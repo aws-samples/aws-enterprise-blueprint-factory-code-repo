@@ -1,8 +1,6 @@
 import yaml
 import boto3
 import shutil
-# subprocess is used only to run the AWS CLI with a fixed argument list
-import subprocess  # nosec B404
 from botocore.exceptions import ClientError
 import logging
 import json
@@ -15,10 +13,6 @@ logger = logging.getLogger()
 
 logger.info("Starting...")
 
-# Resolve the AWS CLI to an absolute path instead of relying on PATH lookup at call time
-AWS_CLI = shutil.which("aws")
-if AWS_CLI is None:
-    raise SystemExit("AWS CLI not found on PATH")
 
 exitcode = 0
 
@@ -31,6 +25,16 @@ def Convert_Key_Value(key_value_dict):
     for k,v in key_value_dict.items():
         key_value_list.append({'Key': k,'Value': v})
     return key_value_list
+
+def stage_product_template(template_path, output_path):
+    """Stage the product template for upload.
+
+    The admin product template (bp-pipeline.yaml) has no local artifact references, so
+    `aws cloudformation package` would return it unchanged. Copy it directly instead of
+    running the AWS CLI. If you add local artifacts (for example CodeUri), upload them and
+    rewrite the references here.
+    """
+    shutil.copyfile(template_path, output_path)
 
 session = boto3.Session()
 
@@ -84,18 +88,7 @@ for conf_product in conf_product_dev_admin_list:
     response_search_product = servicecatalog_client.search_products_as_admin(Filters={'FullTextSearch' : [ conf_product['name']]})
     if not response_search_product['ProductViewDetails']:
         # cloudformation package
-        # Fixed argument list without a shell; arguments come from the admin-controlled code repository.
-        subprocess.run(  # nosec B603
-        [
-            AWS_CLI, "cloudformation", "package",
-            "--region", os.getenv("AWS_REGION"),
-            "--template-file", "{}/Product/{}".format(os.getenv("CODEBUILD_SRC_DIR"),product_template),
-            "--s3-bucket", os.getenv("ARTIFACT_BUCKET"),
-            "--s3-prefix", "resource/{}/{}".format(conf_product['name'],product_version),
-            "--output-template-file", "product-{}-{}.yml".format(conf_product['name'],product_version),
-        ],
-        check=True, # if failed, stop the script immediately, prevent the sub sequence command to run  
-        )
+        stage_product_template("{}/Product/{}".format(os.getenv("CODEBUILD_SRC_DIR"),product_template), "product-{}-{}.yml".format(conf_product['name'],product_version))
         logger.info("Created Cloudformation package for Cloudformation template {}".format(product_template))
         # copy packaged cfn template to s3 artifact bucket
         s3_client.upload_file("product-{}-{}.yml".format(conf_product['name'],product_version), os.getenv("ARTIFACT_BUCKET"), "product-{}-{}.yml".format(conf_product['name'],product_version),ExtraArgs={"ServerSideEncryption": "AES256"})
@@ -189,18 +182,7 @@ for conf_product in conf_product_dev_admin_list:
             ssm_client.get_parameter(Name="{}/{}/{}/product-version-id".format(SSM_PRODUCT_PREFIX,conf_product['name'],tmp1_product_version),WithDecryption=True)['Parameter']['Value']
         except ssm_client.exceptions.ParameterNotFound:
             # cloudformation package
-            # Fixed argument list without a shell; arguments come from the admin-controlled code repository.
-            subprocess.run(  # nosec B603
-            [
-                AWS_CLI, "cloudformation", "package",
-                "--region", os.getenv("AWS_REGION"),
-                "--template-file", "{}/Product/{}".format(os.getenv("CODEBUILD_SRC_DIR"),tmp1_product_template),
-                "--s3-bucket", os.getenv("ARTIFACT_BUCKET"),
-                "--s3-prefix", "resource/{}/{}".format(conf_product['name'],tmp1_product_version),
-                "--output-template-file", "product-{}-{}.yml".format(conf_product['name'],tmp1_product_version)
-            ],
-            check=True, # if failed, stop the script immediately, prevent the sub sequence command to run
-            )
+            stage_product_template("{}/Product/{}".format(os.getenv("CODEBUILD_SRC_DIR"),tmp1_product_template), "product-{}-{}.yml".format(conf_product['name'],tmp1_product_version))
             logger.info("Created Cloudformation package for Cloudformation template {}".format(tmp1_product_template))
             #copy packaged cfn template to s3 artifact bucket
             s3_client.upload_file("product-{}-{}.yml".format(conf_product['name'],tmp1_product_version), os.getenv("ARTIFACT_BUCKET"), "product-{}-{}.yml".format(conf_product['name'],product_version),ExtraArgs={"ServerSideEncryption": "AES256"})
