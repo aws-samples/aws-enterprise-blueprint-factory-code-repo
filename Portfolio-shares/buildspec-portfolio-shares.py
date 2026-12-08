@@ -21,6 +21,23 @@ session = boto3.Session()
 ssm_client = session.client('ssm')
 servicecatalog_client = session.client('servicecatalog')
 
+def org_node_id(value):
+    """Return the bare ID (o-... or ou-...) from an ID or an AWS Organizations ARN."""
+    return str(value).strip().rsplit("/", 1)[-1]
+
+def list_portfolio_shares(portfolio_id, share_type):
+    """Return all portfolio shares of the given type, following pagination."""
+    shares, token = [], None
+    while True:
+        kwargs = {'PortfolioId': portfolio_id, 'Type': share_type}
+        if token:
+            kwargs['PageToken'] = token
+        response = servicecatalog_client.describe_portfolio_shares(**kwargs)
+        shares += response.get('PortfolioShareDetails', [])
+        token = response.get('NextPageToken')
+        if not token:
+            return shares
+
 with open(CONFIG_FILE_DEV, "r") as config_file_dev:
     config_file_dev_json = yaml.safe_load(config_file_dev)
    
@@ -33,9 +50,6 @@ config_file_dev_admin_json = {
       "owner": "ServiceCatalogAdminTeam",
       "provider_name": "AWS",
       "description": "Admin products portfolio",
-      "portfolio_access_roles": [
-        "arn:aws:iam::831932040055:role/codebuild-servicecatalog-admin-role"
-      ],
       "portfolio_access_roles": [
         "{}".format(os.getenv('ServiceCatalogAdminRole'))
       ],
@@ -91,7 +105,7 @@ for portfolio in conf_portfolio_list:
                 servicecatalog_client.delete_portfolio_share(PortfolioId=sc_portfolio_id,AccountId=sc_portfolio_share['PrincipalId'])
                 logger.info("Deleted Portfolio Share {} for portfolio {}".format(sc_portfolio_share['PrincipalId'],portfolio['portfolio_name']))
             except ClientError as e:
-                logger.info("Delete Portfolio Share {} for portfolio {} failed with error {}".format(sc_portfolio_share['PrincipalId'],portfolio['portfolio_name'],e.message))
+                logger.info("Delete Portfolio Share {} for portfolio {} failed with error {}".format(sc_portfolio_share['PrincipalId'],portfolio['portfolio_name'],e))
     #Iterate through shares in config, Create shares if not exist in existing portfolios
     for conf_portfolio_share in conf_portfolio_shares:
         if conf_portfolio_share['account_id'] not in sc_portfolio_shares_acc_id:
@@ -99,49 +113,40 @@ for portfolio in conf_portfolio_list:
                 servicecatalog_client.create_portfolio_share(PortfolioId=sc_portfolio_id,AccountId=conf_portfolio_share['account_id'])
                 logger.info("Created Portfolio Share {} for portfolio {}".format(conf_portfolio_share['account_id'],portfolio['portfolio_name']))
             except ClientError as e:
-                logger.info("Create Portfolio Share {} for portfolio {} failed with error {}".format(conf_portfolio_share['account_id'],portfolio['portfolio_name'],e.message))
-    #### Create, Update and Delete Service Catalog Portfolio Shares - OU      
-    ### Associate, Update and disassociate Service Catalog Portfolio Principals
-    # sc_portfolio_ou = servicecatalog_client.describe_portfolio_shares(PortfolioId=sc_portfolio_id,Type='ORGANIZATION')
-    # if sc_portfolio_ou is not None and 'PortfolioShareDetails' in sc_portfolio_ou:
-    #     sc_portfolio_ou_id = [d['PrincipalId'] for d in sc_portfolio_ou['PortfolioShareDetails'] if 'PrincipalId' in d]
-    # else:
-    #     sc_portfolio_ou_id = []
-        
-    if 'share_to_ou' in portfolio:
-        conf_portfolio_ou = portfolio['share_to_ou']
-        if conf_portfolio_ou is None:
-            conf_portfolio_ou = []
-    else:
-        conf_portfolio_ou = []
-    if "share_to_ou" in portfolio:
-        sc_portfolio_ou = servicecatalog_client.describe_portfolio_shares(PortfolioId=sc_portfolio_id,Type='ORGANIZATION')
-        if sc_portfolio_ou is not None and 'PortfolioShareDetails' in sc_portfolio_ou:
-            sc_portfolio_ou_id = [d['PrincipalId'] for d in sc_portfolio_ou['PortfolioShareDetails'] if 'PrincipalId' in d]
+                logger.info("Create Portfolio Share {} for portfolio {} failed with error {}".format(conf_portfolio_share['account_id'],portfolio['portfolio_name'],e))
+    ### Create and delete portfolio shares with AWS Organizations nodes
+    # Each share_to_ou entry is one of:
+    #   - ou_id: ou-xxxx-xxxxxxxx   -> share with that organizational unit (and its child OUs and accounts)
+    #   - org_id: o-xxxxxxxxxx      -> share with every account in the organization
+    # Shares that are no longer listed in the config file are revoked. Unchanged shares are left as they are.
+    desired_org_nodes = set()
+    for entry in (portfolio.get('share_to_ou') or []):
+        if isinstance(entry, dict) and entry.get('ou_id'):
+            desired_org_nodes.add(('ORGANIZATIONAL_UNIT', org_node_id(entry['ou_id'])))
+        elif isinstance(entry, dict) and entry.get('org_id'):
+            desired_org_nodes.add(('ORGANIZATION', org_node_id(entry['org_id'])))
         else:
-            sc_portfolio_ou_id = []
+            logger.error("Ignoring share_to_ou entry {} for portfolio {}: expected ou_id or org_id".format(entry, portfolio['portfolio_name']))
 
-        for sc_ou_id in sc_portfolio_ou_id:
-            if sc_ou_id not in conf_portfolio_ou:
-#                servicecatalog_client.disassociate_principal_from_portfolio(PortfolioId=sc_portfolio_id,PrincipalARN=portfolio_principal_ARN)
-                servicecatalog_client.delete_portfolio_share(PortfolioId=sc_portfolio_id,OrganizationNode={'Type':'ORGANIZATION','Value': sc_ou_id} )
-                logger.info("Disassociated ou id {} with portfolio {}".format(sc_ou_id,portfolio['portfolio_name']))
-        for conf_ou_id in conf_portfolio_ou:
-            if conf_ou_id not in sc_portfolio_ou_id:
-                org_arn = "arn:aws:organizations::{}:organization/{}".format(os.environ["AWS_ACCOUNT_ID"],conf_ou_id['org_id'])
-                try:
-#                    servicecatalog_client.associate_principal_with_portfolio(PortfolioId=sc_portfolio_id,PrincipalType='IAM',PrincipalARN=portfolio_principal_ARN)
-                    servicecatalog_client.create_portfolio_share(PortfolioId=sc_portfolio_id,OrganizationNode={'Type':'ORGANIZATION','Value': org_arn}, SharePrincipals=True,ShareTagOptions=True )
-                    logger.info("Associated ou id {} with portfolio {}".format(org_arn,portfolio['portfolio_name']))
-                except ClientError as e:
-                    logger.info("Failed to associate ou id {} with portfolio {}. Error message: {}".format(org_arn,portfolio['portfolio_name'],e))
-#     else:
-#         for sc_ou_id in sc_portfolio_ou_id:
-# #            servicecatalog_client.disassociate_principal_from_portfolio(PortfolioId=sc_portfolio_id,PrincipalARN=ou_id)
-#             servicecatalog_client.delete_portfolio_share(PortfolioId=sc_portfolio_id,OrganizationNode={'Type':'ORGANIZATION','Value': sc_ou_id} )
-#             logger.info("Disassociated ou id {} with portfolio {}".format(sc_ou_id,portfolio['portfolio_name']))
+    existing_org_nodes = set()
+    for node_type in ('ORGANIZATION', 'ORGANIZATIONAL_UNIT'):
+        for share in list_portfolio_shares(sc_portfolio_id, node_type):
+            existing_org_nodes.add((node_type, org_node_id(share['PrincipalId'])))
 
-                       
+    for node_type, node_id in sorted(existing_org_nodes - desired_org_nodes):
+        try:
+            servicecatalog_client.delete_portfolio_share(PortfolioId=sc_portfolio_id, OrganizationNode={'Type': node_type, 'Value': node_id})
+            logger.info("Revoked {} share {} for portfolio {}".format(node_type, node_id, portfolio['portfolio_name']))
+        except ClientError as e:
+            logger.error("Failed to revoke {} share {} for portfolio {}: {}".format(node_type, node_id, portfolio['portfolio_name'], e))
+
+    for node_type, node_id in sorted(desired_org_nodes - existing_org_nodes):
+        try:
+            servicecatalog_client.create_portfolio_share(PortfolioId=sc_portfolio_id, OrganizationNode={'Type': node_type, 'Value': node_id}, SharePrincipals=True, ShareTagOptions=True)
+            logger.info("Shared portfolio {} with {} {}".format(portfolio['portfolio_name'], node_type, node_id))
+        except ClientError as e:
+            logger.error("Failed to share portfolio {} with {} {}: {}".format(portfolio['portfolio_name'], node_type, node_id, e))
+
     ### Create, Update and Delete Service Catalog Portfolio Tags
     if "stack_tags" in portfolio:
         sc_portfolio_tags = servicecatalog_client.describe_portfolio(Id=sc_portfolio_id)['Tags']
