@@ -138,10 +138,12 @@ for portfolio in portfolios_to_be_deleted:
     for portfolio_share_acc in portfolio_sharedAccounts_list['PortfolioShareDetails']:
         servicecatalog_client.delete_portfolio_share(PortfolioId=portfolio['Id'],AccountId=portfolio_share_acc['PrincipalId'])
         logger.info("Deleted portfolio-share ACCOUNT {} for Portfolio {}".format(portfolio_share_acc['PrincipalId'],portfolio['DisplayName']))
-    portfolio_sharedOrg_list = servicecatalog_client.describe_portfolio_shares(PortfolioId=portfolio['Id'],Type='ORGANIZATION')
-    for portfolio_sharedOrg_acc in portfolio_sharedOrg_list['PortfolioShareDetails']:
-        servicecatalog_client.delete_portfolio_share(PortfolioId=portfolio['Id'],OrganizationNode = {'Type': 'ORGANIZATION','Value': portfolio_sharedOrg_acc['PrincipalId']})
-        logger.info("Deleted portfolio-share Org {} for Portfolio {}".format(portfolio_sharedOrg_acc['PrincipalId'],portfolio['DisplayName']))
+    # Organization and OU shares must both be removed before the portfolio can be deleted
+    for org_share_type in ('ORGANIZATION', 'ORGANIZATIONAL_UNIT'):
+        portfolio_sharedOrg_list = servicecatalog_client.describe_portfolio_shares(PortfolioId=portfolio['Id'],Type=org_share_type)
+        for portfolio_sharedOrg_acc in portfolio_sharedOrg_list['PortfolioShareDetails']:
+            servicecatalog_client.delete_portfolio_share(PortfolioId=portfolio['Id'],OrganizationNode = {'Type': org_share_type,'Value': portfolio_sharedOrg_acc['PrincipalId']})
+            logger.info("Deleted portfolio-share {} {} for Portfolio {}".format(org_share_type,portfolio_sharedOrg_acc['PrincipalId'],portfolio['DisplayName']))
     ## Disassociate IAM Principals associated with the portfolio
     portfolio_principals_list =  servicecatalog_client.list_principals_for_portfolio(PortfolioId=portfolio['Id'])['Principals']
     for principal in portfolio_principals_list:
